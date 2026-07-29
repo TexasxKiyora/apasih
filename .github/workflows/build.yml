@@ -1,246 +1,74 @@
-name: Flutter Build APK
+name: Build Flutter APK (zip path OR url)
 
 on:
   workflow_dispatch:
     inputs:
+      job_id:
+        description: "ID job dari Telegram"
+        required: true
+      zip_path:
+        description: "Path zip di repo (mis: uploads/xxx.zip). Kosongkan jika pakai zip_url"
+        required: false
+        default: ""
       zip_url:
-        description: 'URL ZIP project Flutter'
-        required: true
-        type: string
-      tag:
-        description: 'Tag untuk release'
-        required: true
-        type: string
-      build_type:
-        description: 'Tipe build (release/debug)'
-        required: true
-        default: 'release'
-        type: choice
-        options:
-          - release
-          - debug
-
-permissions:
-  contents: write
-  actions: write
-  checks: write
-
-env:
-  FLUTTER_VERSION: '3.22.4'
+        description: "Direct URL zip. Kosongkan jika pakai zip_path"
+        required: false
+        default: ""
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    
+
     steps:
-      - name: 🧹 Bersihkan workspace
-        run: |
-          sudo rm -rf ${{ github.workspace }}/*
-          sudo rm -rf ${{ github.workspace }}/.* 2>/dev/null || true
-          mkdir -p ${{ github.workspace }}/project
+      - name: Checkout repo
+        uses: actions/checkout@v4
 
-      - name: 📥 Download project ZIP
-        run: |
-          echo "📥 Download dari: ${{ github.event.inputs.zip_url }}"
-          curl -L -o project.zip "${{ github.event.inputs.zip_url }}"
-          echo "📦 Size ZIP: $(du -h project.zip | cut -f1)"
-          unzip -q project.zip -d project/
-          echo "📂 Isi folder:"
-          ls -la project/
-          echo ""
-          echo "📂 Struktur project:"
-          find project/ -type f -name "*.yaml" -o -name "*.dart" -o -name "*.gradle" | head -20
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
-      - name: 🔧 Setup Flutter
+      - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
 
-      - name: 📦 Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'zulu'
-          java-version: '17'
-
-      - name: 🔧 Setup Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          cmdline-tools-version: 'latest'
-
-      - name: 🧹 Bersihkan project
-        working-directory: project
+      - name: Prepare workspace
         run: |
-          # Bersihkan file cache/gradle yang corrupt
-          find . -name "*.lock" -delete 2>/dev/null || true
-          find . -name ".gradle" -type d -exec rm -rf {} + 2>/dev/null || true
-          find . -name "build" -type d -exec rm -rf {} + 2>/dev/null || true
-          find . -name ".dart_tool" -type d -exec rm -rf {} + 2>/dev/null || true
-          find . -name "pubspec.lock" -delete 2>/dev/null || true
-          
-          echo "✅ Project dibersihkan"
+          set -e
+          mkdir -p work
+          cd work
 
-      - name: 🔍 Debug pubspec.yaml
-        working-directory: project
-        run: |
-          if [ -f "pubspec.yaml" ]; then
-            echo "✅ pubspec.yaml ditemukan!"
-            echo "📄 Isi pubspec.yaml:"
-            cat pubspec.yaml | head -50
+          if [ -n "${{ inputs.zip_url }}" ]; then
+            echo "MODE: zip_url"
+            curl -L --fail --retry 3 --retry-delay 2 "${{ inputs.zip_url }}" -o project.zip
+          elif [ -n "${{ inputs.zip_path }}" ]; then
+            echo "MODE: zip_path"
+            cp "../${{ inputs.zip_path }}" project.zip
           else
-            echo "❌ pubspec.yaml TIDAK DITEMUKAN!"
-            echo "📂 Isi folder:"
-            ls -la
+            echo "ERROR: zip_url atau zip_path wajib diisi."
             exit 1
           fi
 
-      - name: 📦 Install dependencies
-        working-directory: project
-        run: |
-          flutter pub get --no-example
-          flutter pub upgrade --no-example 2>/dev/null || true
+          unzip -q project.zip -d project
 
-      - name: 🧪 Analisis kode (cuma warning)
-        working-directory: project
-        id: analyze
-        continue-on-error: true
-        run: |
-          echo "[RESULT_ANALYZE]" > analyze_result.txt
-          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings 2>&1 | tee -a analyze_result.txt
-          echo "[END_RESULT_ANALYZE]" >> analyze_result.txt
-          cat analyze_result.txt
+      - name: Flutter pub get
+        working-directory: work/project
+        run: flutter pub get
 
-      - name: 🛠️ Build APK (${{ github.event.inputs.build_type }})
-        working-directory: project
-        id: build
-        continue-on-error: true
-        run: |
-          if [ "${{ github.event.inputs.build_type }}" == "debug" ]; then
-            echo "🔨 Building DEBUG APK..."
-            flutter build apk --debug --no-tree-shake-icons
-            APK_PATH="build/app/outputs/flutter-apk/app-debug.apk"
-          else
-            echo "🔨 Building RELEASE APK..."
-            flutter build apk --release --no-tree-shake-icons
-            APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
-          fi
-          
-          echo "✅ Build selesai!"
-          echo "APK_PATH=$APK_PATH" >> $GITHUB_OUTPUT
+      - name: Build APK (release)
+        working-directory: work/project
+        run: flutter build apk --release
 
-      - name: 🔄 Retry build jika gagal (release only)
-        if: steps.build.outcome == 'failure' && github.event.inputs.build_type == 'release'
-        working-directory: project
-        continue-on-error: true
+      - name: Collect outputs
         run: |
-          echo "⚠️ Build pertama gagal, mencoba ulang dengan --no-sound-null-safety..."
-          flutter clean
-          flutter pub get
-          flutter build apk --release --no-tree-shake-icons --no-sound-null-safety
-          
-          if [ -f "build/app/outputs/flutter-apk/app-release.apk" ]; then
-            echo "✅ Retry berhasil!"
-            echo "APK_PATH=build/app/outputs/flutter-apk/app-release.apk" >> $GITHUB_OUTPUT
-          fi
+          mkdir -p out
+          cp work/project/build/app/outputs/flutter-apk/app-release.apk "out/app-release-${{ inputs.job_id }}.apk"
 
-      - name: 🔄 Retry build jika gagal (debug only)
-        if: steps.build.outcome == 'failure' && github.event.inputs.build_type == 'debug'
-        working-directory: project
-        continue-on-error: true
-        run: |
-          echo "⚠️ Build pertama gagal, mencoba ulang..."
-          flutter clean
-          flutter pub get
-          flutter build apk --debug --no-tree-shake-icons
-          
-          if [ -f "build/app/outputs/flutter-apk/app-debug.apk" ]; then
-            echo "✅ Retry berhasil!"
-            echo "APK_PATH=build/app/outputs/flutter-apk/app-debug.apk" >> $GITHUB_OUTPUT
-          fi
-
-      - name: 📦 Kompres APK ke ZIP (artifact friendly)
-        if: success() || steps.build.outcome == 'success'
-        working-directory: project
-        run: |
-          APK_FILE=""
-          if [ -f "build/app/outputs/flutter-apk/app-release.apk" ]; then
-            APK_FILE="build/app/outputs/flutter-apk/app-release.apk"
-          elif [ -f "build/app/outputs/flutter-apk/app-debug.apk" ]; then
-            APK_FILE="build/app/outputs/flutter-apk/app-debug.apk"
-          fi
-          
-          if [ -n "$APK_FILE" ]; then
-            echo "✅ APK ditemukan di: $APK_FILE"
-            cp "$APK_FILE" app.apk
-            zip -j app.zip app.apk
-            echo "APK_EXISTS=true" >> $GITHUB_ENV
-          else
-            echo "❌ APK TIDAK DITEMUKAN!"
-            echo "APK_EXISTS=false" >> $GITHUB_ENV
-            echo "📂 Isi folder build:"
-            find build/ -type f 2>/dev/null || echo "Folder build kosong"
-            exit 1
-          fi
-
-      - name: 📤 Upload APK ZIP ke Artifact
-        if: env.APK_EXISTS == 'true'
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-build
-          path: project/app.zip
-          retention-days: 3
-          if-no-files-found: error
-
-      - name: 📤 Upload ke Release
-        if: env.APK_EXISTS == 'true'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ github.event.inputs.tag }}"
-          ZIP_FILE="project/app.zip"
-          
-          echo "🏷️ Tag: $TAG"
-          echo "📦 File: $ZIP_FILE"
-          echo "📦 Size: $(du -h $ZIP_FILE | cut -f1)"
-          
-          # Buat release menggunakan GitHub CLI
-          gh release create "$TAG" "$ZIP_FILE" \
-            --title "Build $TAG" \
-            --notes "APK build dari workflow" \
-            --draft \
-            --prerelease
-          
-          echo "✅ Release berhasil dibuat!"
-
-      - name: 📤 Upload log build
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs
-          path: project/analyze_result.txt
-          retention-days: 1
-          if-no-files-found: ignore
-
-      - name: 📤 Upload log jika gagal
-        if: failure()
-        working-directory: project
-        run: |
-          echo "❌ BUILD GAGAL! Mengumpulkan log..."
-          find . -name "*.log" -exec echo "=== {} ===" \; -exec cat {} \; 2>/dev/null || true
-          echo ""
-          echo "📂 Struktur build:"
-          find build/ -type f 2>/dev/null | head -30 || echo "Tidak ada folder build"
-
-      - name: ✅ Status akhir
-        if: always()
-        run: |
-          echo "📊 STATUS AKHIR BUILD:"
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-          if [ "${{ env.APK_EXISTS }}" == "true" ]; then
-            echo "✅ BUILD SUKSES! APK berhasil dibuat dan diupload."
-          else
-            echo "❌ BUILD GAGAL! Cek log di atas untuk detail error."
-          fi
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          name: apk-${{ inputs.job_id }}
+          path: out/*.apk
